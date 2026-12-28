@@ -1,0 +1,89 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scanner Trafic</title><link rel="manifest" href="manifest.json">
+<style>
+body{margin:0;padding:16px;background:#101820;color:#eef1f3;font:16px system-ui,sans-serif;max-width:560px;margin:auto}
+h1{font-size:1.5rem;border-bottom:4px solid #ffc400;padding-bottom:8px}
+button{width:100%;padding:14px;margin:6px 0;border:0;border-radius:6px;background:#ffc400;color:#101820;font:600 1rem system-ui}
+button.s{background:#2a3844;color:#eef1f3}button:disabled{opacity:.4}
+.c{border-left:4px solid #ffc400;padding:8px 12px;margin:10px 0;background:#19242e}
+.c b{font-size:1.3rem}pre{white-space:pre-wrap;font-size:12px;color:#9fb0bd}
+</style></head><body>
+<h1>Scanner Trafic</h1>
+<p id="st">Branche l’adaptateur, mets le contact (moteur arrêté), puis connecte.</p>
+<button id="ble">Connecter (Bluetooth BLE)</button>
+<button id="spp" class="s">Connecter (Bluetooth classique)</button>
+<button id="scan" disabled>Lire les pannes</button>
+<button id="copy" class="s" disabled>Copier le rapport</button>
+<button id="clr" class="s" disabled>Effacer les pannes moteur</button>
+<div id="out"></div>
+<details><summary>Journal technique</summary><pre id="log"></pre></details>
+<script>
+const $=id=>document.getElementById(id),say=t=>$('st').textContent=t;
+let send,buf='',done=null,can=true,report='',queue=Promise.resolve();
+function rx(t){buf+=t;if(buf.includes('>')&&done){done(buf.replace('>',''));done=null}}
+function cmd(c,ms=8000){const p=queue.then(async()=>{buf='';
+ const r=new Promise((ok,ko)=>{done=ok;setTimeout(()=>ko(Error('Pas de réponse à '+c)),ms)});
+ await send(c+'\r');const a=await r;$('log').textContent+=c+' → '+a.trim()+'\n';return a});
+ queue=p.catch(()=>{});return p}
+const UUIDS=[0xfff0,0xffe0,0x18f0,'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
+async function ble(){
+ const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:UUIDS});
+ const g=await d.gatt.connect();let w,n;
+ for(const s of await g.getPrimaryServices()){const cs=await s.getCharacteristics();
+  const nn=cs.find(c=>c.properties.notify),ww=cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
+  if(nn&&ww){n=nn;w=ww;break}}
+ if(!w)throw Error('Adaptateur non reconnu');
+ await n.startNotifications();
+ n.addEventListener('characteristicvaluechanged',e=>rx(new TextDecoder().decode(e.target.value)));
+ send=t=>{const b=new TextEncoder().encode(t);return w.properties.writeWithoutResponse?w.writeValueWithoutResponse(b):w.writeValue(b)};
+}
+async function spp(){
+ if(!navigator.serial)throw Error('Mets Chrome à jour : Bluetooth classique non disponible');
+ const p=await navigator.serial.requestPort();await p.open({baudRate:38400});
+ const wr=p.writable.getWriter(),rd=p.readable.getReader(),dec=new TextDecoder();
+ (async()=>{for(;;){const{value,done:end}=await rd.read();if(end)break;rx(dec.decode(value))}})().catch(()=>say('Connexion perdue'));
+ send=t=>wr.write(new TextEncoder().encode(t));
+}
+async function connect(open){try{
+ say('Connexion…');await open();
+ for(const c of ['ATZ','ATE0','ATL0','ATH0','ATSP0'])await cmd(c);
+ const t=await cmd('0100',20000);
+ if(!/41 ?00/.test(t))throw Error('Le calculateur ne répond pas. Vérifie que le contact est mis.');
+ const n=(await cmd('ATDPN')).trim().replace(/^A/,'');can='6789'.includes(n[0]);
+ say('Connecté. Batterie : '+(await cmd('ATRV')).trim());
+ $('scan').disabled=$('clr').disabled=false;
+}catch(e){say(e.message)}}
+const D={P0016:'Calage vilebrequin / arbre à cames incohérent',P0045:'Commande du turbo : circuit ouvert',P0087:'Pression de rampe carburant trop basse',P0089:'Régulateur de pression carburant',P0093:'Fuite importante du circuit carburant',P0100:'Débitmètre d’air : circuit',P0101:'Débitmètre d’air : valeur incohérente',P0110:'Sonde température d’air',P0115:'Sonde température moteur',P0190:'Capteur de pression de rampe',P0201:'Injecteur cylindre 1',P0202:'Injecteur cylindre 2',P0203:'Injecteur cylindre 3',P0204:'Injecteur cylindre 4',P0234:'Turbo : suralimentation excessive',P0235:'Capteur de pression turbo',P0299:'Turbo : pression insuffisante',P0300:'Ratés d’allumage / combustion aléatoires',P0335:'Capteur vilebrequin',P0340:'Capteur d’arbre à cames',P0380:'Bougies de préchauffage',P0401:'Vanne EGR : débit insuffisant',P0403:'Vanne EGR : circuit',P0409:'Capteur de position EGR',P0500:'Capteur de vitesse véhicule',P0560:'Tension batterie anormale',P2002:'Filtre à particules : efficacité insuffisante',P2463:'Filtre à particules encrassé (suie)'};
+function dtc(h){const a=parseInt(h[0],16);return 'PCBU'[a>>2]+(a&3)+h.slice(1)}
+function parse(raw,head){
+ const lines=raw.split(/[\r\n]+/).map(l=>l.replace(/\s/g,'')).filter(Boolean);
+ let msgs=[],m=null;
+ for(const l of lines){
+  if(/^[0-9A-F]{3}$/.test(l)){m={len:parseInt(l,16)*2,d:''};msgs.push(m)}
+  else if(/^[0-9A-F]:/.test(l)&&m)m.d=(m.d+l.slice(2)).slice(0,m.len);
+  else msgs.push({d:l})}
+ const out=new Set();
+ for(const {d} of msgs){if(!d.startsWith(head))continue;
+  const body=can?d.slice(4,4+parseInt(d.slice(2,4),16)*4):d.slice(2);
+  for(const c of body.match(/[0-9A-F]{4}/g)||[])if(c!=='0000')out.add(dtc(c))}
+ return [...out]}
+$('scan').onclick=async()=>{try{
+ say('Lecture…');$('out').innerHTML='';report='Renault Trafic – '+new Date().toLocaleString('fr-FR')+'\n';
+ let total=0,bad=false;
+ for(const [c,h,name] of [['03','43','Confirmées'],['07','47','En attente'],['0A','4A','Permanentes']]){
+  const r=await cmd(c,15000),codes=parse(r,h);
+  if(!codes.length&&!new RegExp(h+'|NO ?DATA').test(r))bad=true;
+  for(const k of codes){total++;const t=D[k]||'Description non incluse : cherche ce code avec « Renault Trafic »';
+   $('out').insertAdjacentHTML('beforeend',`<div class="c"><b>${k}</b> (${name.toLowerCase()})<br>${t}</div>`);
+   report+=`${k} (${name}) : ${t}\n`}}
+ say(total?total+' code(s) trouvé(s)':bad?'Lecture incomplète : voir le journal technique':'Aucun code moteur trouvé. ABS et airbag ne sont pas contrôlés.');
+ $('copy').disabled=!total;
+}catch(e){say(e.message)}};
+$('copy').onclick=()=>navigator.clipboard.writeText(report).then(()=>say('Rapport copié'));
+$('clr').onclick=async()=>{
+ if(!confirm('Note d’abord les codes. Contact mis, moteur arrêté. Effacer ?'))return;
+ try{const r=await cmd('04',15000);say(/44/.test(r)?'Effacé. Relis les pannes pour vérifier.':'Effacement refusé : voir le journal')}catch(e){say(e.message)}};
+$('ble').onclick=()=>connect(ble);$('spp').onclick=()=>connect(spp);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+</script></body></html>
